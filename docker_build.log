@@ -1,0 +1,25 @@
+# Use official Node.js as the base image
+FROM node:20-slim AS builder
+
+# Set working directory
+WORKDIR /app
+
+# Install dependencies for building
+COPY frontend/package*.json ./
+RUN npm install
+
+# Copy all frontend files and build
+COPY frontend/ .
+RUN npm run build
+
+# --- Service with Nginx ---
+FROM nginx:alpine
+
+# Copy build files from builder stage
+COPY --from=builder /app/dist /usr/share/nginx/html
+
+# Expose port
+EXPOSE 80
+
+# Start Nginx
+CMD ["nginx", "-g", "daemon off;"]

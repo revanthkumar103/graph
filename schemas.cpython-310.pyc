@@ -1,0 +1,56 @@
+from typing import List, Dict, Any
+import tiktoken
+from loguru import logger
+import uuid
+
+class ChunkingStrategy:
+    """Implement sliding window chunking for long documents."""
+    
+    def __init__(self, chunk_size: int = 512, overlap: int = 64, model: str = "gpt-4"):
+        self.chunk_size = chunk_size
+        self.overlap = overlap
+        try:
+            self.tokenizer = tiktoken.encoding_for_model(model)
+        except KeyError:
+            logger.warning(f"Model {model} not found by tiktoken, defaulting to cl100k_base.")
+            self.tokenizer = tiktoken.get_encoding("cl100k_base")
+
+    def chunk_text(self, text: str, doc_id: str, metadata: Dict[str, Any] = None) -> List[Dict[str, Any]]:
+        """Splits text into chunks using sliding window (tokens, not chars)."""
+        if not text:
+            return []
+            
+        tokens = self.tokenizer.encode(text)
+        total_tokens = len(tokens)
+        
+        chunks = []
+        start = 0
+        
+        while start < total_tokens:
+            end = min(start + self.chunk_size, total_tokens)
+            chunk_tokens = tokens[start:end]
+            chunk_text = self.tokenizer.decode(chunk_tokens)
+            
+            chunk_metadata = metadata.copy() if metadata else {}
+            chunk_metadata.update({
+                "doc_id": doc_id,
+                "start_token": start,
+                "end_token": end,
+                "token_count": len(chunk_tokens)
+            })
+            
+            chunks.append({
+                "id": str(uuid.uuid4()),
+                "doc_id": doc_id,
+                "content": chunk_text,
+                "metadata": chunk_metadata
+            })
+            
+            # Step the window. If we reached the end, break.
+            if end >= total_tokens:
+                break
+            
+            start += (self.chunk_size - self.overlap)
+            
+        logger.info(f"Split document {doc_id} into {len(chunks)} chunks.")
+        return chunks

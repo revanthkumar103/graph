@@ -1,0 +1,156 @@
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from loguru import logger
+import uvicorn
+import os
+from typing import List, Dict, Any, Optional
+from datetime import datetime
+
+from .utils.config import settings
+from .models.schemas import (
+    IngestRequest, SearchQuery, SearchResponse, QAResponse, 
+    DocumentChunk, Entity, Triple
+)
+from .ingestion.connectors import FileProcessor
+from .ingestion.document_cleaner import DocumentCleaner
+from .ingestion.chunking import ChunkingStrategy
+from .extraction.pipeline import ExtractionPipeline
+from .graph.graph_store import Neo4jGraphStore
+from .rag.vstore import EmbeddingPipeline, VectorStore
+from .rag.qa_chain import RAGChain
+
+# Initialize app
+app = FastAPI(
+    title="AI Knowledge Graph Builder",
+    description="Enterprise Intelligence Platform powered by LLMs and Neo4j.",
+    version="1.0.0"
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# State initialization (In a larger app, use Dependency Injection / Services)
+# For demo, keeping these as global singletons initialized on startup
+# However, you should use FastAPI Lifespan or dependency injection in production.
+
+@app.on_event("startup")
+async def startup_event():
+    logger.info("Starting AI Knowledge Graph Builder services...")
+    global graph_store, extraction_pipeline, vstore, embedding_pipeline, chunker, qa_chain
+    
+    graph_store = Neo4jGraphStore()
+    graph_store.initialize_schema()
+    
+    extraction_pipeline = ExtractionPipeline()
+    vstore = VectorStore(vector_dim=1536) # Default for text-embedding-3-small
+    embedding_pipeline = EmbeddingPipeline()
+    chunker = ChunkingStrategy(chunk_size=512, overlap=64)
+    qa_chain = RAGChain()
+    
+    logger.success("All services initialized.")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    graph_store.close()
+    logger.info("Shutdown services.")
+
+# --- API Endpoints ---
+
+@app.get("/health")
+def health_check():
+    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+
+@app.post("/api/ingest", response_model=Dict[str, Any])
+async def ingest_document(file: UploadFile = File(...)):
+    """Ingest, clean, chunk, and extract triples from a document."""
+    try:
+        content = await file.read()
+        filename = file.filename
+        file_type = filename.split('.')[-1]
+        
+        # 1. Extract & Clean
+        raw_text = FileProcessor.extract_text(content, file_type)
+        cleaned_text = DocumentCleaner.clean_text(raw_text)
+        
+        # 2. Chunk
+        doc_id = filename # Mock ID for now, ideally persistent UUID
+        chunks_data = chunker.chunk_text(cleaned_text, doc_id)
+        
+        # 3. Process each chunk
+        all_triples = []
+        for c in chunks_data:
+            chunk_obj = DocumentChunk(
+                id=c['id'],
+                doc_id=c['doc_id'],
+                content=c['content'],
+                metadata=c['metadata']
+            )
+            
+            # Embed chunk for VStore
+            embedding = embedding_pipeline.get_embeddings([chunk_obj.content])[0]
+            vstore.add_chunks([chunk_obj], [embedding])
+            
+            # Extract triples via LLM
+            triples = await extraction_pipeline.extract_triples(chunk_obj)
+            for t in triples:
+                graph_store.upsert_triple(t)
+                all_triples.append(t)
+                
+        return {
+            "status": "success",
+            "chunks_count": len(chunks_data),
+            "triples_extracted": len(all_triples),
+            "filename": filename
+        }
+    except Exception as e:
+        logger.error(f"Ingestion failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/search/semantic", response_model=SearchResponse)
+async def semantic_search(query: SearchQuery):
+    """Semantic search across document chunks."""
+    try:
+        query_embedding = embedding_pipeline.get_embeddings([query.query])[0]
+        results = vstore.search(query_embedding, top_k=query.top_k)
+        
+        chunks = [r[0] for r in results]
+        scores = [r[1] for r in results]
+        
+        return SearchResponse(chunks=chunks, scores=scores)
+    except Exception as e:
+        logger.error(f"Semantic search failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/search/qa", response_model=QAResponse)
+async def knowledge_qa(query: SearchQuery):
+    """RAG-powered Q&A with generated answer and source citations."""
+    try:
+        # 1. Retrieve
+        query_embedding = embedding_pipeline.get_embeddings([query.query])[0]
+        results = vstore.search(query_embedding, top_k=query.top_k)
+        chunks = [r[0] for r in results]
+        
+        # 2. Synthesize
+        response = await qa_chain.generate_answer(query.query, chunks)
+        return response
+    except Exception as e:
+        logger.error(f"QA failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/graph/stats")
+async def get_graph_stats():
+    """Returns graph summary metrics."""
+    return graph_store.get_stats()
+
+@app.get("/api/graph/entity/{name}")
+async def get_entity_neighborhood(name: str):
+    """Returns an entity and its neighbors for visualization."""
+    return graph_store.get_entity_neighborhood(name)
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
